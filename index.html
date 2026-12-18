@@ -142,7 +142,72 @@ const defaults=['티키타'];
 const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
 const now=()=>new Date().toISOString();
 const clean=x=>typeof x==='string'?x:'';
-function photoSafe(x){return typeof x==='string'&&/^data:image\/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/=]+$/.test(x)?x:''}
+
+// Images may be embedded in legacy archives or referenced by a content-addressed private file.
+const ASSET_RE=/^images\/([0-9a-f]{40})\.(webp|jpeg|png|gif)$/;
+const assetUrls=new Map(),assetUploads=new Map();
+let assetActive=0;const assetQueue=[];
+function queuedAsset(task){return new Promise((resolve,reject)=>{assetQueue.push({task,resolve,reject});pumpAssets()})}
+function pumpAssets(){while(assetActive<4&&assetQueue.length){const item=assetQueue.shift();assetActive++;Promise.resolve().then(item.task).then(item.resolve,item.reject).finally(()=>{assetActive--;pumpAssets()})}}
+function mediaMime(ext){return 'image/'+ext}
+async function fetchAssetBlob(ref){
+ const m=ASSET_RE.exec(ref);if(!m)throw Error('잘못된 이미지 경로');
+ const response=await ASSET_FETCH(ref,m);
+ if(!response.ok)throw Error('사진을 불러오지 못했습니다 (HTTP '+response.status+')');
+ return new Blob([await response.arrayBuffer()],{type:mediaMime(m[2])});
+}
+function resolveAsset(ref){
+ if(!assetUrls.has(ref)){const promise=queuedAsset(()=>fetchAssetBlob(ref)).then(b=>URL.createObjectURL(b)).catch(e=>{assetUrls.delete(ref);throw e});assetUrls.set(ref,promise)}
+ return assetUrls.get(ref);
+}
+const mediaObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+ for(const e of entries)if(e.isIntersecting){const im=e.target;mediaObserver.unobserve(im);const src=im.dataset.assetRef;if(src)loadAssetImage(im,src)}
+},{rootMargin:'180px'}):null;
+function loadAssetImage(im,src){resolveAsset(src).then(url=>{if(im.isConnected&&im.dataset.assetRef===src)im.src=url}).catch(()=>{if(im.isConnected)im.dispatchEvent(new Event('error'))})}
+function setImage(im,src){
+ im.loading='lazy';im.decoding='async';
+ if(!ASSET_RE.test(src)){im.src=src;return}
+ im.dataset.assetRef=src;
+ if(mediaObserver)mediaObserver.observe(im);else queueMicrotask(()=>loadAssetImage(im,src));
+}
+async function blobDataURI(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)})}
+async function portableArchive(payload){
+ const data=JSON.parse(payload);
+ for(const c of data.characters){
+  c.photos=await Promise.all(c.photos.map(async x=>ASSET_RE.test(x)?blobDataURI(await queuedAsset(()=>fetchAssetBlob(x))):x));
+  if(ASSET_RE.test(c.preview))c.preview=await blobDataURI(await queuedAsset(()=>fetchAssetBlob(c.preview)));
+ }
+ return JSON.stringify(data,null,2);
+}
+async function imageRef(src){
+ const match=/^data:image\/(webp|jpeg|png|gif);base64,([a-zA-Z0-9+/=]+)$/.exec(src);
+ if(!match)return src;
+ const bytes=Uint8Array.from(atob(match[2]),c=>c.charCodeAt(0)),head=new TextEncoder().encode('blob '+bytes.length+'\0'),all=new Uint8Array(head.length+bytes.length);all.set(head);all.set(bytes,head.length);
+ const sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1',all)),x=>x.toString(16).padStart(2,'0')).join('');
+ const ref='images/'+sha+'.'+match[1];
+ if(!assetUploads.has(ref)){
+  const promise=queuedAsset(()=>ASSET_UPLOAD(ref,match[2],sha)).catch(e=>{assetUploads.delete(ref);throw e});assetUploads.set(ref,promise)
+ }
+ await assetUploads.get(ref);return ref;
+}
+async function splitArchive(payload){
+ const data=JSON.parse(payload);
+ for(const c of data.characters){const refs=[];for(const photo of c.photos)refs.push(await imageRef(photo));c.photos=refs;if(c.preview)c.preview=await imageRef(c.preview)}
+ return JSON.stringify(data,null,2);
+}
+async function ASSET_FETCH(ref){if(!token)throw Error('먼저 GitHub를 연결하세요.');return api(REPO+'/contents/'+ref+'?ref=main',{accept:'application/vnd.github.raw+json'})}
+async function ASSET_UPLOAD(ref,content,sha){
+ if(!token)throw Error('GitHub 연결 필요');
+ const path=REPO+'/contents/'+ref;
+ let r=await api(path+'?ref=main',{accept:'application/vnd.github.object+json'});
+ if(r.ok){const d=await r.json();if(d.sha!==sha)throw Error('사진 파일 해시가 일치하지 않습니다.');return}
+ if(r.status!==404)throw Error('사진 확인 실패 (HTTP '+r.status+')');
+ r=await api(path,{method:'PUT',body:{message:'Store private character image',content,branch:'main'}});
+ if(r.ok){const d=await r.json();if(d.content?.sha!==sha)throw Error('사진 저장 결과 확인 실패');return}
+ if(r.status===409||r.status===422){const retry=await api(path+'?ref=main',{accept:'application/vnd.github.object+json'});if(retry.ok&&(await retry.json()).sha===sha)return}
+ throw Error('사진 저장 실패 (HTTP '+r.status+')');
+}
+function photoSafe(x){return typeof x==='string'&&(/^data:image\/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/=]+$/.test(x)||ASSET_RE.test(x))?x:''}
 function stringArray(a){return Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string').map(x=>x.trim()).filter(Boolean))]:[]}
 function registryFor(list,extra=[]){return [...new Set([...defaults,...stringArray(extra),...list.flatMap(c=>c.platforms||[])])].sort((a,b)=>a.localeCompare(b,'ko'))}
 function unpackRegistry(d,list){return registryFor(list,Array.isArray(d)?[]:d?.platformTags)}
@@ -242,6 +307,7 @@ async function saveHosted(payload){
  savingBusy=true;controls();$('saveState').textContent='GitHub 저장 중…';
  try{
   await verifyPrivate();
+  payload=await splitArchive(payload);
   const response=await api(REMOTE,{method:'PUT',body:{message:'Update private character archive',content:utf8Base64(payload),sha:hostedRevision,branch:'main'}});
   if(response.status===409||response.status===422)throw Error('다른 기기에서 변경됐거나 저장 요청이 거절되었습니다. 최신 데이터를 다시 불러오세요.');
   if(!response.ok)throw Error('GitHub 저장 실패 (HTTP '+response.status+')');
@@ -287,7 +353,7 @@ function visible(){
 }
 function portrait(c,extra='',index=0){
  const src=c.photos[index]||c.preview||c._cardImage,count=c._summary?c._photoCount:c.photos.length,p=make('div','portrait '+extra+(src&&!count?' preview-only':''));
- if(src){const im=make('img');im.alt=c.name+(count?' 캐릭터 사진':' 원본 미리보기');im.loading='lazy';im.decoding='async';im.src=src;im.onerror=()=>{im.remove();if(!p.querySelector('.initial'))p.append(make('span','initial',Array.from(c.name.trim())[0]||'?'))};p.append(im);if(!count)p.append(make('span','initial',Array.from(c.name.trim())[0]||'?'),make('span','preview-badge','저해상도 미리보기'));else if(count>1&&!extra.includes('detailphoto'))p.append(make('span','album-count','▧ '+count))}
+ if(src){const im=make('img');im.alt=c.name+(count?' 캐릭터 사진':' 원본 미리보기');im.loading='lazy';im.decoding='async';im.onerror=()=>{im.remove();if(!p.querySelector('.initial'))p.append(make('span','initial',Array.from(c.name.trim())[0]||'?'))};p.append(im);setImage(im,src);if(!count)p.append(make('span','initial',Array.from(c.name.trim())[0]||'?'),make('span','preview-badge','저해상도 미리보기'));else if(count>1&&!extra.includes('detailphoto'))p.append(make('span','album-count','▧ '+count))}
  else p.append(make('span','initial',Array.from(c.name.trim())[0]||'?'));return p;
 }
 function chipGroup(c){const d=make('div','chips');if(c.world)d.append(make('span','chip',c.world));for(const t of c.tags.split(',').map(t=>t.trim()).filter(Boolean).slice(0,5))d.append(make('span','chip',t));return d}
@@ -434,7 +500,7 @@ async function openDetail(id){
  let c=byId(id);if(!c)return;current=id;const v=++detailVersion,root=$('detailContent');root.replaceChildren();
 
  const intro=make('div','detailintro'),photoArea=make('div'),photoBox=make('div');photoBox.append(portrait(c,'detailphoto'));photoArea.append(photoBox);
- if(c.photos.length){const strip=make('div','detailalbum');for(const [i,src] of c.photos.entries()){const b=make('button',i===0?'active':'',undefined);b.type='button';b.setAttribute('aria-label','이미지 '+(i+1));const im=make('img');im.src=src;im.alt='이미지 '+(i+1);b.append(im);b.onclick=()=>{photoBox.replaceChildren(portrait(c,'detailphoto',i));strip.querySelectorAll('button').forEach((el,j)=>el.classList.toggle('active',j===i))};strip.append(b)}photoArea.append(strip,make('div','albuminfo',c.photos.length+'장의 이미지 · 썸네일을 눌러 보기'))}
+ if(c.photos.length){const strip=make('div','detailalbum');for(const [i,src] of c.photos.entries()){const b=make('button',i===0?'active':'',undefined);b.type='button';b.setAttribute('aria-label','이미지 '+(i+1));const im=make('img');im.alt='이미지 '+(i+1);b.append(im);setImage(im,src);b.onclick=()=>{photoBox.replaceChildren(portrait(c,'detailphoto',i));strip.querySelectorAll('button').forEach((el,j)=>el.classList.toggle('active',j===i))};strip.append(b)}photoArea.append(strip,make('div','albuminfo',c.photos.length+'장의 이미지 · 썸네일을 눌러 보기'))}
  else if(c.preview)photoArea.append(make('div','albuminfo','티키타 제공 저해상도 미리보기입니다. 원본 이미지는 수정 화면에서 첨부할 수 있습니다.'));
  const info=make('div');info.append(make('h2','',c.name),make('p','',meta(c)),chipGroup(c));intro.append(photoArea,info);
  const main=make('div','materialprofile');main.append(section('외형 설명',c.appearance),section('외형 프롬프트',c.prompt,{prompt:true}),section('기타 설명',c.notes),section('🔒 비밀 설정',c.secret,{secret:true}));
@@ -444,7 +510,7 @@ async function openDetail(id){
 }
 function renderPhotos(){
  $('photoCount').textContent=photos.length+'장';const root=$('editPhotos');root.replaceChildren();
- for(let i=0;i<photos.length;i++){const item=make('div','editthumb'+(i===0?' cover':''));const img=make('img');img.src=photos[i];img.alt='첨부 이미지 '+(i+1);const actions=make('div','thumbactions');if(i===0)actions.append(make('span','coverlabel','대표'));else{const cover=make('button','','대표');cover.type='button';cover.onclick=()=>{photos.unshift(photos.splice(i,1)[0]);renderPhotos()};actions.append(cover)}
+ for(let i=0;i<photos.length;i++){const item=make('div','editthumb'+(i===0?' cover':''));const img=make('img');img.alt='첨부 이미지 '+(i+1);setImage(img,photos[i]);const actions=make('div','thumbactions');if(i===0)actions.append(make('span','coverlabel','대표'));else{const cover=make('button','','대표');cover.type='button';cover.onclick=()=>{photos.unshift(photos.splice(i,1)[0]);renderPhotos()};actions.append(cover)}
  const del=make('button','danger','삭제');del.type='button';del.setAttribute('aria-label','이미지 '+(i+1)+' 삭제');del.onclick=()=>{photos.splice(i,1);renderPhotos()};actions.append(del);item.append(img,actions);root.append(item)}
 }
 function renderPlatformChoices(){
@@ -459,7 +525,7 @@ async function openEdit(id){
  for(const f of fields)$(f).value=c?c[f]:'';setManualMaterials(c);
  if(!c&&active.startsWith('w:')&&active!=='w:')$('world').value=active.slice(2);
  photos=[...(c?.photos||[])];chosenPlatforms=c?[...c.platforms]:active.startsWith('p:')&&active!=='p:'?[active.slice(2)]:[];draftPlatformTags=[];$('newPlatform').value='';renderPhotos();renderPlatformChoices();
- const preview=$('importPreview');preview.replaceChildren();preview.hidden=!c?.preview;if(c?.preview){const im=make('img');im.src=c.preview;im.alt='저해상도 미리보기';preview.append(im,make('span','','티키타에서 가져온 임시 미리보기 · 원본은 이미지 추가로 첨부하세요.'))}
+ const preview=$('importPreview');preview.replaceChildren();preview.hidden=!c?.preview;if(c?.preview){const im=make('img');im.alt='저해상도 미리보기';setImage(im,c.preview);preview.append(im,make('span','','티키타에서 가져온 임시 미리보기 · 원본은 이미지 추가로 첨부하세요.'))}
  $('deleteCurrent').hidden=!c;overlay('detailOverlay',false);overlay('editOverlay',true);setTimeout(()=>$('name').focus(),30);
 }
 $('addPlatform').onclick=addPlatformTag;$('newPlatform').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();addPlatformTag()}};
@@ -498,7 +564,7 @@ $('worldGroup').onclick=()=>{groupByWorld=!groupByWorld;render()};$('add').oncli
 $('settingsOpen').onclick=()=>overlay('settingsOverlay',true);$('closeSettings').onclick=()=>overlay('settingsOverlay',false);
 for(const id of ['detailOverlay','settingsOverlay'])$(id).addEventListener('click',e=>{if(e.target===$(id)){if(id==='detailOverlay')closeDetail();else overlay(id,false)}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('editOverlay').classList.contains('open'))closeEdit();else if($('detailOverlay').classList.contains('open'))closeDetail();else overlay('settingsOverlay',false)}});
-$('export').onclick=async()=>{if(hostedMode&&!initialized)return;if(!(await ensureFullArchive(false)))return;const b=new Blob([pack()],{type:'application/json'}),u=URL.createObjectURL(b),a=make('a');a.href=u;a.download='characters.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1000);toast('JSON 백업을 내보냈습니다.')};
+$('export').onclick=async()=>{if(hostedMode&&!initialized)return;if(!(await ensureFullArchive(false)))return;let backup;try{backup=await portableArchive(pack())}catch(e){toast('사진까지 백업하지 못했습니다: '+e.message);return}const b=new Blob([backup],{type:'application/json'}),u=URL.createObjectURL(b),a=make('a');a.href=u;a.download='characters.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1000);toast('JSON 백업을 내보냈습니다.')};
 $('importBtn').onclick=()=>{if(hostedMode&&(!initialized||hostedBlocked)){toast('먼저 GitHub 연결 상태를 확인해주세요.');return;}$('importFile').click()};
 $('importSeed').onclick=async()=>{try{if(!(await ensureFullArchive()))return;const data=initialPayload(),seed=decodeBackup(data),ids=new Set(characters.map(c=>c.id)),missing=seed.filter(c=>!ids.has(c.id));if(!missing.length){toast('초기 자료가 이미 등록되어 있습니다.');return}if(!confirm('기존 캐릭터는 유지하고 티키타 '+missing.length+'명을 추가할까요?'))return;const list=[...characters,...missing],registry=registryFor(list,[...platformRegistry,...unpackRegistry(data,seed)]);if(await persist(list,false,registry)){characters=list;platformRegistry=registry;active='all';render();toast('초기 자료를 추가했습니다.')}}catch(e){toast('초기 자료를 불러올 수 없습니다.')}};
 $('importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{if(!(await ensureFullArchive()))return;const data=JSON.parse(await f.text()),list=decodeBackup(data),registry=unpackRegistry(data,list);if(!confirm('현재 '+characters.length+'명을 백업 파일의 '+list.length+'명으로 교체할까요? 먼저 내보내기를 권장합니다.'))return;if(await persist(list,false,registry)){characters=list;platformRegistry=registry;active='all';render();toast('백업을 불러왔습니다.')}}catch(err){toast('불러오기 실패: '+err.message)}finally{e.target.value=''}};
@@ -534,7 +600,7 @@ async function getRemote(cached){
 function utf8Base64(s){const bytes=new TextEncoder().encode(s);let bin='';for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(bin)}
 async function dismissConnection(){
  if(busy||savingBusy)return;
- sessionEpoch++;token='';repoName='';REPO='';REMOTE='';remoteKnown=false;hostedRevision='';initialized=false;hostedFull=false;cacheEnabled=false;characters=[];platformRegistry=[];fileCache.clear();materialCache.clear();current=null;editing=null;detailVersion++;
+ sessionEpoch++;for(const p of assetUrls.values())p.then(URL.revokeObjectURL).catch(()=>{});assetUrls.clear();assetUploads.clear();token='';repoName='';REPO='';REMOTE='';remoteKnown=false;hostedRevision='';initialized=false;hostedFull=false;cacheEnabled=false;characters=[];platformRegistry=[];fileCache.clear();materialCache.clear();current=null;editing=null;detailVersion++;
  try{sessionStorage.removeItem(SESSION)}catch{}await clearCache();
  $('token').value='';$('repoName').value='';$('rememberTab').checked=false;$('cacheDevice').checked=false;updateHostedControls(true);render();controls();status('미연결 · 캐시 삭제 완료');$('saveState').textContent='비공개 저장소 연결 필요';$('syncWarning').hidden=true;overlay('detailOverlay',false);overlay('editOverlay',false);
 }
